@@ -50,6 +50,29 @@ DOWNLOAD_TIMEOUT_MILLISECONDS = (
 )  # Allow 15 minutes for each download attempt.
 MAXIMUM_ATTEMPTS = 3  # Number of tries for navigation and downloads.
 
+PERMANENT_STATUS_CODES = {
+    401,
+    403,
+    404,
+    410,
+}  # Refusals that an immediate retry is unlikely to change.
+BLOCKED_EXTENSIONS = (
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "avif",
+    "svg",
+    "ico",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "mp4",
+    "webm",
+)  # Unneeded files.
+
 BROWSER_FETCH_SCRIPT = """
 async ([url, timeoutMilliseconds]) => { // Receive the address and time limit from Python.
     const response = await fetch(url, {signal: AbortSignal.timeout(timeoutMilliseconds)}); // Request the file.
@@ -364,6 +387,39 @@ def iterate_result_pages(
         page_number += 1  # Advance the page counter.
 
 
+def block_unneeded_resources(
+    context: BrowserContext, page: Page
+) -> None:  # Stop images, fonts and videos loading.
+    session = context.new_cdp_session(
+        page
+    )  # Connect to the tab without disabling the browser cache.
+    session.send("Network.enable")  # Turn on network controls.
+    patterns = [
+        pattern
+        for name in BLOCKED_EXTENSIONS
+        for pattern in (f"*.{name}", f"*.{name}?*")
+    ]  # Build the patterns.
+    session.send(
+        "Network.setBlockedURLs", {"urls": patterns}
+    )  # Block matching requests before they are sent.
+    logger.debug(
+        "Blocking images, fonts and videos on the results page"
+    )  # Record the setting.
+
+
+def is_permanent_failure(
+    error: Exception,
+) -> bool:  # Decide whether asking again would waste bandwidth.
+    if isinstance(error, ValueError):  # The server sent something that is not a PDF.
+        return True  # Do not download it again.
+    match = re.search(
+        r"HTTP status (\d{3})", str(error)
+    )  # Find the status code in the message.
+    return (
+        bool(match) and int(match.group(1)) in PERMANENT_STATUS_CODES
+    )  # Check for a lasting refusal.
+
+
 def download_through_tab(
     context: BrowserContext, url: str
 ) -> bytes:  # Download by opening the file in a real tab.
@@ -469,6 +525,10 @@ def fetch_pdf_bytes(
         except (
             PlaywrightError
         ) as error:  # Redirects or network errors can stop the fetch.
+            if is_permanent_failure(
+                error
+            ):  # The server has already given a clear answer.
+                raise  # Do not send a second request.
             logger.debug(
                 "In-page fetch failed, using a tab: %s", str(error).splitlines()[0]
             )  # Explain the fallback.
@@ -508,6 +568,10 @@ def save_pdf(
                 document.url,
                 str(error).split("\n")[0],
             )  # Report the reason.
+            if is_permanent_failure(
+                error
+            ):  # Another request would get the same answer.
+                break  # Stop retrying to save bandwidth.
             if attempt < MAXIMUM_ATTEMPTS:  # Pause only if another attempt remains.
                 time.sleep(attempt * 2)  # Wait longer after each failure.
         else:  # Run when the file was saved.
@@ -578,6 +642,9 @@ def scrape(
                 NAVIGATION_TIMEOUT_MILLISECONDS
             )  # Limit navigation waits.
             results_page = context.new_page()  # Open the tab used for searching.
+            block_unneeded_resources(
+                context, results_page
+            )  # Save bandwidth on every results page.
             for links in iterate_result_pages(
                 results_page
             ):  # Visit every page of results.
