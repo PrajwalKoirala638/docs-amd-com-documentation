@@ -1,0 +1,667 @@
+"""Download every PDF listed on AMD's documentation hub using Playwright and Chromium."""  # Describe the module.
+
+from __future__ import annotations  # Allow modern type hints to be evaluated lazily.
+
+import base64  # Decode PDF bytes returned from the browser page.
+import hashlib  # Create a stable fallback name from a URL.
+import logging  # Write application log messages.
+import os  # Remove environment variables that enable Playwright debug output.
+import re  # Replace characters that are unsafe in filenames.
+import sqlite3  # Store the per-run download cache.
+import sys  # Send logs to standard output and set the exit code.
+import time  # Pause between retries and polling attempts.
+import unicodedata  # Convert accented letters to plain letters.
+from collections.abc import Iterator  # Type the pagination generator.
+from contextlib import closing  # Guarantee that the database connection is closed.
+from dataclasses import dataclass  # Create small data containers with little code.
+from pathlib import Path  # Work with filesystem paths safely.
+from urllib.parse import (
+    unquote,
+    urldefrag,
+    urljoin,
+    urlsplit,
+)  # Parse and normalize URLs.
+
+from playwright.sync_api import (
+    BrowserContext,
+    Page,
+    sync_playwright,
+)  # Import the browser automation types.
+from playwright.sync_api import (
+    Error as PlaywrightError,
+)  # Import the base Playwright exception.
+from playwright.sync_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)  # Import the Playwright timeout exception.
+
+START_URL = "https://www.amd.com/en/search/documentation/hub.html#sortCriteria=%40amd_release_date%20descending&numberOfResults=96"  # First results page.
+PROJECT_DIRECTORY = (
+    Path(__file__).resolve().parent
+)  # Keep all output beside this script.
+DOWNLOAD_DIRECTORY = (
+    PROJECT_DIRECTORY / "PDFs"
+)  # Folder that holds the downloaded documents.
+DATABASE_PATH = PROJECT_DIRECTORY / "cache.db"  # The single SQLite database file.
+RESULT_LINK_SELECTOR = 'a[href]:has(atomic-result-text[field="title"])'  # Matches each search result title link.
+NAVIGATION_TIMEOUT_MILLISECONDS = 90_000  # Maximum wait for a page navigation.
+RESULTS_TIMEOUT_SECONDS = 60  # Maximum wait for search results to render.
+DOWNLOAD_TIMEOUT_MILLISECONDS = (
+    15 * 60 * 1_000
+)  # Allow 15 minutes for each download attempt.
+MAXIMUM_ATTEMPTS = 3  # Number of tries for navigation and downloads.
+
+BROWSER_FETCH_SCRIPT = """
+async ([url, timeoutMilliseconds]) => { // Receive the address and time limit from Python.
+    const response = await fetch(url, {signal: AbortSignal.timeout(timeoutMilliseconds)}); // Request the file.
+    if (!response.ok) throw new Error(`HTTP status ${response.status}`); // Reject failed responses.
+    const blob = await response.blob(); // Read the complete response body.
+    return await new Promise((resolve, reject) => { // Wrap the file reader in a promise.
+        const reader = new FileReader(); // Create a reader for binary data.
+        reader.onload = () => resolve(reader.result.split(",")[1] || ""); // Return only the base64 text.
+        reader.onerror = () => reject(reader.error); // Report reading failures.
+        reader.readAsDataURL(blob); // Start converting the data to base64.
+    }); // Finish the promise.
+} // Finish the browser function.
+"""  # JavaScript that downloads a file through Chromium's own network stack.
+
+logger = logging.getLogger(
+    "amd_pdf_scraper"
+)  # Use a named logger so library messages stay hidden.
+
+
+@dataclass(frozen=True)  # Make document records immutable.
+class Document:  # Describe one PDF found in the search results.
+    url: str  # Absolute address of the PDF.
+    title: str  # Title shown in the search result.
+    filename: str  # Name used when saving the file.
+
+
+@dataclass  # Generate the constructor automatically.
+class Statistics:  # Count what happened during the run.
+    pages_processed: int = 0  # Number of result pages handled.
+    links_discovered: int = 0  # Number of PDF links found.
+    downloaded: int = 0  # Number of successful downloads.
+    skipped_existing: int = 0  # Number of files already on disk.
+    skipped_duplicate: int = 0  # Number of repeated URLs.
+    failed: int = 0  # Number of failed downloads.
+
+
+def configure_logging() -> None:  # Set up console logging for this application only.
+    for variable_name in (
+        "DEBUG",
+        "PWDEBUG",
+    ):  # Visit the variables that enable Playwright debugging.
+        os.environ.pop(variable_name, None)  # Remove each one if it exists.
+    console_handler = logging.StreamHandler(sys.stdout)  # Send messages to the console.
+    console_handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)-8s | %(message)s")
+    )  # Add time and level.
+    logger.addHandler(console_handler)  # Attach the handler to the application logger.
+    logger.setLevel(logging.DEBUG)  # Record every level from DEBUG upward.
+    logger.propagate = False  # Keep messages out of the root logger.
+
+
+def initialize_database() -> sqlite3.Connection:  # Create a fresh cache database.
+    logger.info(
+        "Initializing database at %s", DATABASE_PATH
+    )  # Announce database setup.
+    for suffix in (
+        "",
+        "-journal",
+        "-wal",
+        "-shm",
+    ):  # Cover the database and any leftover side files.
+        Path(f"{DATABASE_PATH}{suffix}").unlink(
+            missing_ok=True
+        )  # Delete the old file if present.
+    connection = sqlite3.connect(DATABASE_PATH)  # Create and open the new database.
+    connection.execute(
+        "PRAGMA journal_mode=MEMORY"
+    )  # Avoid creating a journal file on disk.
+    with connection:  # Commit the schema as one transaction.
+        connection.execute(  # Create the cache table.
+            "CREATE TABLE downloads ("  # Name the table.
+            "url TEXT PRIMARY KEY, "  # Prevent duplicate URL records.
+            "filename TEXT NOT NULL, "  # Remember the saved filename.
+            "status TEXT NOT NULL CHECK (status IN ('downloaded', 'skipped', 'failed')))"  # Restrict status values.
+        )  # Finish the table statement.
+        connection.execute(
+            "CREATE INDEX filename_index ON downloads (filename)"
+        )  # Index filenames for lookups.
+    logger.debug("Database table and index created")  # Confirm the schema exists.
+    return connection  # Give the open connection to the caller.
+
+
+def read_status(
+    connection: sqlite3.Connection, url: str
+) -> str | None:  # Look up a URL in the cache.
+    row = connection.execute(
+        "SELECT status FROM downloads WHERE url = ?", (url,)
+    ).fetchone()  # Query safely.
+    logger.debug(
+        "Database lookup for %s returned %s", url, row
+    )  # Record the lookup result.
+    return row[0] if row else None  # Return the status when a record exists.
+
+
+def record_status(
+    connection: sqlite3.Connection, document: Document, status: str
+) -> None:  # Save an outcome.
+    try:  # Protect the run from database write errors.
+        with connection:  # Commit on success and roll back on failure.
+            connection.execute(  # Insert a new record or update the existing one.
+                "INSERT INTO downloads (url, filename, status) VALUES (?, ?, ?) "  # Add the record.
+                "ON CONFLICT(url) DO UPDATE SET status = excluded.status",  # Update only the status on repeats.
+                (document.url, document.filename, status),  # Supply the values safely.
+            )  # Finish the statement.
+    except sqlite3.Error:  # Handle any SQLite failure.
+        logger.exception(
+            "Database write failed for %s", document.url
+        )  # Log the error and continue.
+    else:  # Run only when the write succeeded.
+        logger.debug(
+            "Database stored status %s for %s", status, document.url
+        )  # Confirm the write.
+
+
+def build_filename(
+    url: str,
+) -> str:  # Derive the same clean filename from a URL on every run.
+    original_name = unquote(
+        urlsplit(url).path.rsplit("/", 1)[-1]
+    )  # Take the decoded last path segment.
+    stem = re.sub(
+        r"(\.pdf)+$", "", original_name, flags=re.IGNORECASE
+    )  # Remove any .pdf so it is added only once.
+    plain_text = (
+        unicodedata.normalize("NFKD", stem).encode("ascii", "ignore").decode()
+    )  # Turn accented letters plain.
+    clean_stem = re.sub(r"[^a-z0-9]+", "_", plain_text.lower()).strip(
+        "_"
+    )  # Turn each run of other characters into one _.
+    clean_stem = clean_stem[:200].rstrip("_")  # Keep the name within filesystem limits.
+    if not clean_stem:  # Handle names that contain no usable characters.
+        clean_stem = hashlib.sha256(url.encode()).hexdigest()[
+            :16
+        ]  # Use a stable code made from the URL.
+    return f"{clean_stem}.pdf"  # Add the lowercase extension.
+
+
+def normalize_pdf_url(
+    page_url: str, href: str
+) -> str | None:  # Validate and normalize a link.
+    try:  # Guard against malformed addresses.
+        absolute_url = urldefrag(
+            urljoin(page_url, href.strip())
+        ).url  # Resolve relative links and drop fragments.
+        parts = urlsplit(absolute_url)  # Split the address into components.
+    except ValueError:  # Handle addresses that cannot be parsed.
+        logger.warning("Ignoring invalid URL: %r", href)  # Report the bad link.
+        return None  # Signal that the link is unusable.
+    is_web_address = parts.scheme in {"http", "https"} and bool(
+        parts.netloc
+    )  # Require a real web address.
+    return (
+        absolute_url if is_web_address and parts.path.lower().endswith(".pdf") else None
+    )  # Accept only PDFs.
+
+
+def read_result_links(
+    page: Page,
+) -> list[dict[str, str]]:  # Read every result link currently displayed.
+    return page.locator(
+        RESULT_LINK_SELECTOR
+    ).evaluate_all(  # Run JavaScript across all matching links.
+        """anchors => anchors.map(anchor => ({ // Build one object per link.
+            href: anchor.getAttribute("href") || "", // Read the link address.
+            title: (anchor.querySelector("atomic-text[value]")?.getAttribute("value") // Prefer the title attribute.
+                || anchor.innerText || anchor.textContent || "").trim() // Otherwise use the visible text.
+        }))"""  # Return the collected objects.
+    )  # Finish the evaluation.
+
+
+def wait_for_results(
+    page: Page, previous_addresses: tuple[str, ...] = ()
+) -> list[dict[str, str]]:  # Await new results.
+    deadline = time.monotonic() + RESULTS_TIMEOUT_SECONDS  # Calculate when to give up.
+    last_addresses: tuple[str, ...] = ()  # Remember the previous reading.
+    while time.monotonic() < deadline:  # Keep polling until the time limit.
+        page.wait_for_timeout(1_500)  # Give JavaScript time to render.
+        links = read_result_links(page)  # Read the current links.
+        addresses = tuple(
+            link["href"] for link in links
+        )  # Summarize the page by its addresses.
+        if (
+            addresses
+            and addresses != previous_addresses
+            and addresses == last_addresses
+        ):  # Require new, stable results.
+            return links  # Return the finished result list.
+        last_addresses = addresses  # Save this reading for comparison.
+    raise PlaywrightTimeoutError(
+        "Search results did not load or did not change in time"
+    )  # Report the timeout.
+
+
+def dismiss_cookie_banner(
+    page: Page,
+) -> None:  # Close the consent banner that can block clicks.
+    accept_button = page.locator(
+        "#onetrust-accept-btn-handler"
+    )  # Locate the usual accept button.
+    try:  # The banner is optional.
+        if accept_button.is_visible():  # Check whether it is on screen.
+            accept_button.click(timeout=5_000)  # Close the banner.
+            logger.debug("Cookie banner dismissed")  # Record the action.
+    except PlaywrightError as error:  # Ignore banner problems.
+        logger.debug("Cookie banner could not be dismissed: %s", error)  # Record why.
+
+
+def open_start_page(
+    page: Page,
+) -> list[dict[str, str]]:  # Load the first results page with retries.
+    for attempt in range(1, MAXIMUM_ATTEMPTS + 1):  # Try a limited number of times.
+        try:  # Catch navigation and rendering problems.
+            logger.info(
+                "Navigating to %s (attempt %d)", START_URL, attempt
+            )  # Announce navigation.
+            page.goto("about:blank")  # Reset so a retry performs a full load.
+            response = page.goto(
+                START_URL, wait_until="domcontentloaded"
+            )  # Open the search page.
+            if response and not response.ok:  # Detect an error or blocked response.
+                raise PlaywrightError(
+                    f"HTTP status {response.status}"
+                )  # Treat it as a failure.
+            links = wait_for_results(page)  # Wait for the rendered results.
+        except PlaywrightError as error:  # Handle the failure.
+            logger.warning("Page load failed: %s", error)  # Report the problem.
+            time.sleep(attempt * 5)  # Back off before retrying.
+        else:  # Run when loading worked.
+            logger.info("Page loaded")  # Confirm success.
+            return links  # Hand back the first results.
+    raise RuntimeError(
+        "The documentation page could not be loaded"
+    )  # Stop after all attempts fail.
+
+
+def iterate_result_pages(
+    page: Page,
+) -> Iterator[list[dict[str, str]]]:  # Produce each page of results in turn.
+    links = open_start_page(page)  # Load the first page.
+    seen_pages: set[tuple[str, ...]] = set()  # Track page contents to prevent loops.
+    page_number = 1  # Count pages for logging.
+    while True:  # Continue until pagination ends.
+        addresses = tuple(
+            link["href"] for link in links
+        )  # Identify this page by its links.
+        if addresses in seen_pages:  # Detect a repeated page.
+            logger.error(
+                "Page %d repeats an earlier page; stopping pagination", page_number
+            )  # Report the loop.
+            break  # Leave the pagination loop.
+        seen_pages.add(addresses)  # Remember this page.
+        current_button = page.locator(
+            'nav[aria-label="Pagination"] [aria-current="page"]'
+        )  # Find the active page.
+        shown_number = (
+            current_button.first.text_content()
+            if current_button.count()
+            else str(page_number)
+        )  # Read it.
+        logger.info(
+            "Processing results page %s", (shown_number or "").strip() or page_number
+        )  # Log the number.
+        yield links  # Pause while the caller downloads this page.
+        dismiss_cookie_banner(page)  # Clear anything covering the pager.
+        next_button = page.get_by_role("navigation", name="Pagination").get_by_role(
+            "button", name="Next", exact=True
+        )  # Find Next.
+        try:  # Catch pagination problems.
+            next_button.wait_for(
+                state="visible", timeout=15_000
+            )  # Wait for the button to appear.
+            if not next_button.is_enabled():  # Check whether this is the last page.
+                logger.info(
+                    "Next button is disabled; reached the last page"
+                )  # Explain why we stop.
+                break  # Finish pagination.
+            for attempt in range(
+                1, MAXIMUM_ATTEMPTS + 1
+            ):  # Retry a page change that does not happen.
+                logger.info(
+                    "Moving to the next page (attempt %d)", attempt
+                )  # Announce navigation.
+                next_button.click()  # Request the next page.
+                try:  # Watch for new results.
+                    links = wait_for_results(
+                        page, addresses
+                    )  # Wait until the links change.
+                except (
+                    PlaywrightTimeoutError
+                ):  # The results stayed the same or never appeared.
+                    logger.warning("New results did not appear")  # Report the delay.
+                    if tuple(link["href"] for link in read_result_links(page)) not in (
+                        (),
+                        addresses,
+                    ):  # Page moved late.
+                        links = wait_for_results(
+                            page, addresses
+                        )  # Wait once more without clicking again.
+                        break  # Accept the new page.
+                else:  # The new page loaded.
+                    break  # Stop retrying.
+            else:  # Run when every attempt failed.
+                logger.error(
+                    "Pagination failed after %d attempts", MAXIMUM_ATTEMPTS
+                )  # Report the failure.
+                break  # Stop rather than loop forever.
+        except PlaywrightError:  # Handle a missing or broken pager.
+            logger.exception(
+                "Pagination stopped because of an error"
+            )  # Log the details.
+            break  # End pagination.
+        page_number += 1  # Advance the page counter.
+
+
+def download_through_tab(
+    context: BrowserContext, url: str
+) -> bytes:  # Download by opening the file in a real tab.
+    tab = context.new_page()  # Open a separate tab so the results page is untouched.
+    try:  # Guarantee that the tab is closed.
+        downloads = []  # Collect the download started by the tab.
+        error_statuses: list[int] = []  # Collect failed HTTP status codes.
+        session = context.new_cdp_session(
+            tab
+        )  # Connect to Chromium's developer protocol.
+
+        def force_download(
+            event: dict,
+        ) -> None:  # Inspect each page response before Chromium displays it.
+            status = event.get("responseStatusCode")  # Read the HTTP status.
+            request = {"requestId": event["requestId"]}  # Identify the paused request.
+            if status == 200:  # Change only successful responses.
+                headers = [
+                    header
+                    for header in event.get(
+                        "responseHeaders", []
+                    )  # Copy the existing headers.
+                    if header["name"].lower() != "content-disposition"
+                ]  # Drop the old display instruction.
+                headers.append(
+                    {"name": "Content-Disposition", "value": "attachment"}
+                )  # Ask Chromium to save the file.
+                session.send(
+                    "Fetch.continueResponse",
+                    {**request, "responseCode": status, "responseHeaders": headers},
+                )  # Resume.
+            else:  # Leave redirects and errors unchanged.
+                if status and status >= 400:  # Detect a failed response.
+                    error_statuses.append(status)  # Remember the status.
+                session.send(
+                    "Fetch.continueRequest", request
+                )  # Resume without changes.
+
+        session.on(
+            "Fetch.requestPaused", force_download
+        )  # Register the response handler.
+        finished_states: list[str] = []  # Collect the final state of the download.
+        session.on(
+            "Page.downloadProgress",
+            lambda event: event["state"] != "inProgress"
+            and finished_states.append(event["state"]),
+        )  # Watch progress.
+        session.send("Page.enable")  # Turn on download progress events.
+        session.send(
+            "Fetch.enable",
+            {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]},
+        )  # Watch pages.
+        tab.on(
+            "download", lambda download: downloads.append(download)
+        )  # Capture the download when it starts.
+        deadline = (
+            time.monotonic() + DOWNLOAD_TIMEOUT_MILLISECONDS / 1_000
+        )  # Set the time limit for this attempt.
+        try:  # Navigation raises an error when it turns into a download.
+            tab.goto(
+                url,
+                referer=START_URL,
+                wait_until="commit",
+                timeout=DOWNLOAD_TIMEOUT_MILLISECONDS,
+            )  # Open the file address.
+        except PlaywrightError as error:  # Inspect the navigation error.
+            if "Download is starting" not in str(
+                error
+            ):  # Separate real failures from downloads.
+                raise  # Pass real failures to the caller.
+        while not (
+            downloads and finished_states
+        ):  # Wait for the download to start and finish.
+            if error_statuses:  # The server refused the request.
+                raise PlaywrightError(
+                    f"HTTP status {error_statuses[-1]}"
+                )  # Report the refusal.
+            if time.monotonic() > deadline:  # Give up after 15 minutes.
+                raise PlaywrightError("The download timed out")  # Report the problem.
+            tab.wait_for_timeout(250)  # Let browser events arrive.
+        if failure := downloads[
+            0
+        ].failure():  # Wait for completion and check for an error.
+            raise PlaywrightError(f"Download failed: {failure}")  # Report the failure.
+        content = Path(downloads[0].path()).read_bytes()  # Read the completed download.
+        downloads[0].delete()  # Remove the browser's temporary copy.
+        return content  # Return the file contents.
+    finally:  # Run on success and failure.
+        tab.close()  # Close the download tab.
+
+
+def fetch_pdf_bytes(
+    page: Page, context: BrowserContext, url: str
+) -> bytes:  # Retrieve one file.
+    if (
+        urlsplit(url).netloc == urlsplit(page.url).netloc
+    ):  # Files on the same site can be fetched inside the page.
+        try:  # This is the fastest method.
+            encoded = page.evaluate(
+                BROWSER_FETCH_SCRIPT, [url, DOWNLOAD_TIMEOUT_MILLISECONDS]
+            )  # Fetch inside Chromium.
+            return base64.b64decode(encoded)  # Convert the text back to bytes.
+        except (
+            PlaywrightError
+        ) as error:  # Redirects or network errors can stop the fetch.
+            logger.debug(
+                "In-page fetch failed, using a tab: %s", str(error).splitlines()[0]
+            )  # Explain the fallback.
+    return download_through_tab(
+        context, url
+    )  # Other sites need a real browser navigation.
+
+
+def save_pdf(
+    page: Page, context: BrowserContext, document: Document
+) -> bool:  # Download and save with retries.
+    destination = DOWNLOAD_DIRECTORY / document.filename  # Final location of the file.
+    partial_path = (
+        DOWNLOAD_DIRECTORY / f"{document.filename}.part"
+    )  # Temporary location while writing.
+    for attempt in range(1, MAXIMUM_ATTEMPTS + 1):  # Try a limited number of times.
+        logger.info(
+            "Downloading %s (attempt %d)", document.url, attempt
+        )  # Announce the attempt.
+        try:  # Catch request and disk problems.
+            content = fetch_pdf_bytes(page, context, document.url)  # Retrieve the file.
+            if b"%PDF-" not in content[:1024]:  # Reject error pages disguised as PDFs.
+                raise ValueError(
+                    "Response is not a PDF document"
+                )  # Report the bad content.
+            partial_path.write_bytes(content)  # Write to the temporary file first.
+            partial_path.replace(
+                destination
+            )  # Rename only after the write is complete.
+        except (
+            PlaywrightError,
+            OSError,
+            ValueError,
+        ) as error:  # Handle expected failures.
+            logger.warning(
+                "Download attempt failed for %s: %s",
+                document.url,
+                str(error).split("\n")[0],
+            )  # Report the reason.
+            if attempt < MAXIMUM_ATTEMPTS:  # Pause only if another attempt remains.
+                time.sleep(attempt * 2)  # Wait longer after each failure.
+        else:  # Run when the file was saved.
+            logger.info(
+                "Downloaded %s (%d bytes)", destination.name, len(content)
+            )  # Confirm success.
+            return True  # Report success.
+        finally:  # Always clean up, including after Ctrl+C.
+            partial_path.unlink(missing_ok=True)  # Remove any leftover temporary file.
+    return False  # Report that every attempt failed.
+
+
+def process_document(
+    page: Page,
+    context: BrowserContext,
+    connection: sqlite3.Connection,  # Accept shared resources.
+    document: Document,
+    statistics: Statistics,
+) -> None:  # Accept the document and counters.
+    logger.debug(
+        "Title: %s | URL: %s | Filename: %s",
+        document.title,
+        document.url,
+        document.filename,
+    )  # Show details.
+    status = read_status(connection, document.url)  # Check the cache.
+    match status:  # Choose an action from the cached status.
+        case "downloaded" | "skipped":  # The URL was already handled successfully.
+            statistics.skipped_duplicate += 1  # Count the duplicate.
+            logger.info("Skipping duplicate URL: %s", document.url)  # Report it.
+            return  # Do nothing more.
+        case "failed":  # An earlier attempt did not work.
+            logger.info(
+                "Retrying previously failed URL: %s", document.url
+            )  # Allow another try.
+    if (
+        DOWNLOAD_DIRECTORY / document.filename
+    ).exists():  # Never overwrite an existing file.
+        statistics.skipped_existing += 1  # Count the skip.
+        logger.info("Skipping existing file: %s", document.filename)  # Report it.
+        record_status(connection, document, "skipped")  # Remember the outcome.
+    elif save_pdf(page, context, document):  # Download the missing file.
+        statistics.downloaded += 1  # Count the success.
+        if status == "failed":  # This URL was previously counted as a failure.
+            statistics.failed -= 1  # Correct the failure total.
+        record_status(connection, document, "downloaded")  # Remember the success.
+    else:  # The download did not succeed.
+        statistics.failed += status != "failed"  # Count each failed URL only once.
+        logger.error("Failed download: %s", document.url)  # Report the failure.
+        record_status(
+            connection, document, "failed"
+        )  # Remember it so it can be retried.
+
+
+def scrape(
+    connection: sqlite3.Connection, statistics: Statistics
+) -> None:  # Run the browser session.
+    with sync_playwright() as playwright:  # Start and later stop Playwright.
+        logger.info("Launching Chromium")  # Announce browser startup.
+        browser = playwright.chromium.launch(
+            headless=False
+        )  # Use a visible window, which sites block less often.
+        try:  # Ensure the browser is closed.
+            context = browser.new_context(
+                locale="en-US", viewport={"width": 1366, "height": 900}
+            )  # Create a session.
+            context.set_default_navigation_timeout(
+                NAVIGATION_TIMEOUT_MILLISECONDS
+            )  # Limit navigation waits.
+            results_page = context.new_page()  # Open the tab used for searching.
+            for links in iterate_result_pages(
+                results_page
+            ):  # Visit every page of results.
+                documents = []  # Collect the PDFs on this page.
+                for link in links:  # Examine each result link.
+                    if url := normalize_pdf_url(
+                        results_page.url, link["href"]
+                    ):  # Keep valid PDF addresses.
+                        documents.append(
+                            Document(url, link["title"], build_filename(url))
+                        )  # Store the document.
+                logger.info(
+                    "Found %d PDF links on this page", len(documents)
+                )  # Report the count.
+                statistics.links_discovered += len(documents)  # Add to the total.
+                for document in documents:  # Download one at a time.
+                    try:  # Isolate each document's errors.
+                        process_document(
+                            results_page, context, connection, document, statistics
+                        )  # Handle it.
+                    except Exception:  # Catch anything unexpected.
+                        statistics.failed += 1  # Count the failure.
+                        logger.exception(
+                            "Unexpected error for %s", document.url
+                        )  # Log it and continue.
+                statistics.pages_processed += 1  # Count the finished page.
+        finally:  # Run on success, failure, or interruption.
+            browser.close()  # Close Chromium and its contexts.
+            logger.info("Browser closed")  # Confirm cleanup.
+
+
+def log_summary(statistics: Statistics) -> None:  # Display the final totals.
+    logger.info("========== Final summary ==========")  # Print a heading.
+    logger.info(
+        "Pages processed:            %d", statistics.pages_processed
+    )  # Show pages.
+    logger.info(
+        "PDF links discovered:       %d", statistics.links_discovered
+    )  # Show links.
+    logger.info(
+        "Successfully downloaded:    %d", statistics.downloaded
+    )  # Show downloads.
+    logger.info(
+        "Skipped (already existed):  %d", statistics.skipped_existing
+    )  # Show existing files.
+    logger.info(
+        "Duplicate URLs skipped:     %d", statistics.skipped_duplicate
+    )  # Show duplicates.
+    logger.info("Failed downloads:           %d", statistics.failed)  # Show failures.
+    logger.info(
+        "Download directory:         %s", DOWNLOAD_DIRECTORY
+    )  # Show the folder.
+
+
+def main() -> int:  # Coordinate the whole program.
+    configure_logging()  # Set up logging first.
+    statistics = Statistics()  # Start all counters at zero.
+    exit_code = 0  # Assume success.
+    try:  # Catch failures from setup and scraping.
+        DOWNLOAD_DIRECTORY.mkdir(exist_ok=True)  # Create the download folder.
+        for leftover in DOWNLOAD_DIRECTORY.glob(
+            "*.pdf.part"
+        ):  # Find files from an interrupted run.
+            leftover.unlink()  # Remove each partial file.
+        with closing(
+            initialize_database()
+        ) as connection:  # Open the database and close it afterwards.
+            scrape(connection, statistics)  # Scrape and download.
+    except KeyboardInterrupt:  # Handle Ctrl+C.
+        logger.warning("Interrupted by the user")  # Report the interruption.
+        exit_code = 130  # Use the conventional interrupt code.
+    except sqlite3.Error:  # Handle database setup errors.
+        logger.exception("Database error")  # Log the details.
+        exit_code = 1  # Mark failure.
+    except PlaywrightError:  # Handle browser startup and session errors.
+        logger.exception("Browser error")  # Log the details.
+        exit_code = 1  # Mark failure.
+    except Exception:  # Handle all other problems.
+        logger.exception("Unexpected error")  # Log the details.
+        exit_code = 1  # Mark failure.
+    finally:  # Always report what was done.
+        log_summary(statistics)  # Show the totals.
+    return exit_code  # Give the result to the shell.
+
+
+if __name__ == "__main__":  # Run only when executed directly.
+    sys.exit(main())  # Start the program and exit with its status.
