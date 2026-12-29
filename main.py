@@ -428,6 +428,22 @@ def block_unneeded_resources(
     )  # Record the setting.
 
 
+class BrowserLost(Exception):  # Signal that Chromium closed or crashed.
+    """The browser can no longer be used."""  # Describe the error.
+
+
+def check_browser(
+    error: Exception,
+) -> None:  # Turn a closed-browser error into BrowserLost.
+    message = str(error)  # Read the error text.
+    if any(
+        text in message for text in ("has been closed", "Target closed", "crashed")
+    ):  # Recognize a lost browser.
+        raise BrowserLost(
+            message.split("\n")[0]
+        ) from error  # Stop the current work so it can restart.
+
+
 def is_permanent_failure(
     error: Exception,
 ) -> bool:  # Decide whether asking again would waste bandwidth.
@@ -535,9 +551,10 @@ def download_through_tab(
 def fetch_pdf_bytes(
     page: Page, context: BrowserContext, url: str
 ) -> bytes:  # Retrieve one file.
+    same_site = urlsplit(url).netloc == urlsplit(page.url).netloc  # Compare the hosts.
     if (
-        urlsplit(url).netloc == urlsplit(page.url).netloc
-    ):  # Files on the same site can be fetched inside the page.
+        same_site and "/api/khub/" not in url
+    ):  # API files can be huge, so they skip page memory.
         try:  # This is the fastest method.
             encoded = page.evaluate(
                 BROWSER_FETCH_SCRIPT, [url, DOWNLOAD_TIMEOUT_MILLISECONDS]
@@ -584,6 +601,7 @@ def save_pdf(
             OSError,
             ValueError,
         ) as error:  # Handle expected failures.
+            check_browser(error)  # A lost browser is not the fault of this file.
             logger.warning(
                 "Download attempt failed for %s: %s",
                 document.url,
@@ -686,6 +704,8 @@ def scrape(
                         process_document(
                             results_page, context, connection, document, statistics
                         )  # Handle it.
+                    except BrowserLost:  # The browser is gone.
+                        raise  # Let the job restart.
                     except Exception:  # Catch anything unexpected.
                         statistics.failed += 1  # Count the failure.
                         logger.exception(
@@ -717,6 +737,7 @@ def search_api(page, page_number):  # Request one page of results with retries.
                 SEARCH_API_SCRIPT, [urljoin(BASE_URL, SEARCH_PATH), payload]
             )  # Call the API.
         except PlaywrightError as error:  # Handle the failure.
+            check_browser(error)  # Restart instead of retrying a closed browser.
             logger.warning(
                 "Search page %d failed: %s", page_number, str(error).split("\n")[0]
             )  # Report it.
@@ -750,10 +771,10 @@ def extract_documents(results):  # Pick the PDF documents out of one result page
 
 
 def crawl_search_results(
-    page, context, connection, statistics
+    page, context, connection, statistics, progress
 ):  # Walk through the result pages.
     total_pages = None  # Unknown until the first response arrives.
-    page_number = 1  # Start at the first page.
+    page_number = progress["page"]  # Start where the last browser stopped.
     while True:  # Continue until the server has no more results.
         results = search_api(page, page_number)  # Request this page.
         if results is None:  # The request failed.
@@ -785,6 +806,8 @@ def crawl_search_results(
                 process_document(
                     page, context, connection, document, statistics
                 )  # Check and download.
+            except BrowserLost:  # The browser is gone.
+                raise  # Let the job restart.
             except Exception:  # Catch anything unexpected.
                 statistics.failed += 1  # Count it.
                 logger.exception("Unexpected error for %s", document.url)  # Log it.
@@ -792,10 +815,11 @@ def crawl_search_results(
         if not results.get("moreResults"):  # The server says this was the last page.
             return True  # Report completion.
         page_number += 1  # Move to the next page.
+        progress["page"] = page_number  # Remember it in case the browser closes.
 
 
 def scrape_docs_amd(
-    connection: sqlite3.Connection, statistics: Statistics
+    connection: sqlite3.Connection, statistics: Statistics, progress: dict
 ) -> None:  # Download everything found by the docs.amd.com search API.
     with sync_playwright() as playwright:  # Start and later stop Playwright.
         logger.info("Launching Chromium")  # Announce browser startup.
@@ -808,7 +832,7 @@ def scrape_docs_amd(
                 BASE_URL, wait_until="load", timeout=NAVIGATION_TIMEOUT_MILLISECONDS
             )  # Get fresh cookies.
             if not crawl_search_results(
-                page, context, connection, statistics
+                page, context, connection, statistics, progress
             ):  # Walk every page.
                 raise RuntimeError(
                     "The API search did not finish"
@@ -861,12 +885,13 @@ def main() -> int:  # Coordinate the whole program.
     configure_logging()  # Set up logging.
     statistics = Statistics()  # Start all counters at zero.
     exit_code = 0  # Assume success.
+    progress = {"page": 1}  # Remember the API search page across browser restarts.
     tasks = {  # Connect each argument to its job.
         "documentation-hub": lambda connection: scrape(
             connection, statistics
         ),  # Search results on amd.com.
         "docs-amd": lambda connection: scrape_docs_amd(
-            connection, statistics
+            connection, statistics, progress
         ),  # API search.
     }  # Finish the job list.
     selected = (
@@ -883,11 +908,29 @@ def main() -> int:  # Coordinate the whole program.
         ) as connection:  # Open one database for the whole run.
             for name in selected:  # Run each chosen job.
                 logger.info("Starting %s", name)  # Announce the job.
-                try:  # Keep one job's failure from stopping the other.
-                    tasks[name](connection)  # Run the job.
-                except Exception:  # Handle browser, network and other problems.
-                    logger.exception("%s failed", name)  # Log the details.
-                    exit_code = 1  # Mark failure.
+                restarts = 0  # Count restarts that made no progress.
+                while True:  # Repeat only after a lost browser.
+                    last_page = progress["page"]  # Note where this attempt began.
+                    try:  # Keep one job's failure from stopping the other.
+                        tasks[name](connection)  # Run the job.
+                    except BrowserLost as error:  # Chromium closed or crashed.
+                        restarts = (
+                            1 if progress["page"] > last_page else restarts + 1
+                        )  # Reset after progress.
+                        if restarts <= MAXIMUM_ATTEMPTS:  # Restarts remain.
+                            logger.warning(
+                                "Browser lost (%s); restarting", error
+                            )  # Explain.
+                            time.sleep(5)  # Give the system a moment.
+                            continue  # Open a new browser.
+                        logger.error(
+                            "%s stopped: the browser keeps closing", name
+                        )  # Give up.
+                        exit_code = 1  # Mark failure.
+                    except Exception:  # Handle browser, network and other problems.
+                        logger.exception("%s failed", name)  # Log the details.
+                        exit_code = 1  # Mark failure.
+                    break  # Move to the next job.
     except KeyboardInterrupt:  # Handle Ctrl+C.
         logger.warning("Interrupted by the user")  # Report the interruption.
         exit_code = 130  # Use the conventional interrupt code.
