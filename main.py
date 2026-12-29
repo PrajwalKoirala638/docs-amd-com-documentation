@@ -1,10 +1,12 @@
-"""Download every PDF listed on AMD's documentation hub using Playwright and Chromium."""  # Describe the module.
+"""Download AMD PDF documents from the documentation hub and the docs.amd.com search API."""  # Describe the module.
 
 from __future__ import annotations  # Allow modern type hints to be evaluated lazily.
 
+import argparse  # Read command line options.
 import base64  # Decode PDF bytes returned from the browser page.
 import hashlib  # Create a stable fallback name from a URL.
 import logging  # Write application log messages.
+import math  # Round the page count up.
 import os  # Remove environment variables that enable Playwright debug output.
 import re  # Replace characters that are unsafe in filenames.
 import sqlite3  # Store the per-run download cache.
@@ -16,6 +18,7 @@ from contextlib import closing  # Guarantee that the database connection is clos
 from dataclasses import dataclass  # Create small data containers with little code.
 from pathlib import Path  # Work with filesystem paths safely.
 from urllib.parse import (
+    quote,
     unquote,
     urldefrag,
     urljoin,
@@ -56,6 +59,10 @@ PERMANENT_STATUS_CODES = {
     404,
     410,
 }  # Refusals that an immediate retry is unlikely to change.
+BASE_URL = "https://docs.amd.com/"  # Site that owns the search API.
+SEARCH_PATH = "internal/api/webapp/search"  # Search endpoint.
+CONTENT_PATH = "api/khub/documents/{}/content"  # Address of a document's file.
+PAGE_LIMIT = 20  # API results requested per page.
 BLOCKED_EXTENSIONS = (
     "png",
     "jpg",
@@ -86,6 +93,20 @@ async ([url, timeoutMilliseconds]) => { // Receive the address and time limit fr
     }); // Finish the promise.
 } // Finish the browser function.
 """  # JavaScript that downloads a file through Chromium's own network stack.
+
+SEARCH_API_SCRIPT = """
+async ([url, payload]) => { // Receive the endpoint and body from Python.
+    const response = await fetch(url, { // Send the request with the browser's cookies.
+        method: "POST", // Use the POST method.
+        headers: {"Content-Type": "application/json"}, // Declare a JSON body.
+        body: JSON.stringify(payload), // Convert the body to JSON text.
+        signal: AbortSignal.timeout(120000) // Stop waiting after two minutes.
+    }); // Finish the request.
+    if (!response.ok) throw new Error(`HTTP status ${response.status}`); // Reject failed responses.
+    const results = (await response.json()).results; // Keep only the results, not the large filter lists.
+    return results; // Return them to Python.
+} // Finish the browser function.
+"""  # JavaScript that calls the search API.
 
 logger = logging.getLogger(
     "amd_pdf_scraper"
@@ -676,6 +697,127 @@ def scrape(
             logger.info("Browser closed")  # Confirm cleanup.
 
 
+def search_api(page, page_number):  # Request one page of results with retries.
+    payload = {  # Build the request body.
+        "query": "",
+        "metadataFilters": [],
+        "priors": [],  # Match everything without filters.
+        "page": page_number,
+        "limit": PAGE_LIMIT,  # Choose the page and its size.
+        "sortId": "relevance",
+        "contentLocale": "en-US",  # Sort order and language.
+        "virtualField": "EVERYWHERE",
+        "keywordMatch": None,  # Search all fields.
+        "taruqaTemplateOverride": None,
+        "stickyFiltersId": None,  # Use the defaults.
+    }  # Finish the body.
+    for attempt in range(1, MAXIMUM_ATTEMPTS + 1):  # Try a limited number of times.
+        try:  # Catch request failures.
+            return page.evaluate(
+                SEARCH_API_SCRIPT, [urljoin(BASE_URL, SEARCH_PATH), payload]
+            )  # Call the API.
+        except PlaywrightError as error:  # Handle the failure.
+            logger.warning(
+                "Search page %d failed: %s", page_number, str(error).split("\n")[0]
+            )  # Report it.
+            if is_permanent_failure(error):  # Repeating will not help.
+                break  # Stop retrying.
+            if attempt < MAXIMUM_ATTEMPTS:  # Another try remains.
+                time.sleep(attempt * 10)  # Back off before retrying.
+    return None  # Report that the page could not be read.
+
+
+def extract_documents(results):  # Pick the PDF documents out of one result page.
+    for result in results["retrievedResults"]:  # Visit every result.
+        for variant in result["variants"]:  # A result can hold several versions.
+            details = variant.get("ud")  # Only file documents have this section.
+            if (
+                not details or details.get("mimeType") != "application/pdf"
+            ):  # Skip web articles and other files.
+                continue  # No request is made for them.
+            metadata = {
+                item["key"]: item["values"] for item in details.get("allMetadata", [])
+            }  # Index the metadata.
+            name = (metadata.get("ft:filename") or [details["id"]])[
+                0
+            ]  # Prefer the original filename.
+            url = urljoin(
+                BASE_URL, CONTENT_PATH.format(quote(details["id"], safe="~"))
+            )  # Build the file address.
+            yield Document(
+                url, details.get("title", name), build_filename(quote(name))
+            )  # Emit it.
+
+
+def crawl_search_results(
+    page, context, connection, statistics
+):  # Walk through the result pages.
+    total_pages = None  # Unknown until the first response arrives.
+    page_number = 1  # Start at the first page.
+    while True:  # Continue until the server has no more results.
+        results = search_api(page, page_number)  # Request this page.
+        if results is None:  # The request failed.
+            logger.error("Stopped at API search page %d", page_number)  # Explain.
+            return False  # Report an incomplete run.
+        found = results.get("retrievedResults", [])  # Read the result list.
+        if not found:  # An empty page means the end.
+            return True  # Report completion.
+        if total_pages is None:  # Calculate the page count once.
+            page_size = (
+                len(found) if results.get("moreResults") else PAGE_LIMIT
+            )  # Allow for a smaller server limit.
+            total_pages = max(
+                page_number, math.ceil(results["totalResultsCount"] / page_size)
+            )  # Round up.
+            logger.info(
+                "%d results, %d per page, about %d pages",
+                results["totalResultsCount"],
+                page_size,
+                total_pages,
+            )  # Show.
+        documents = list(extract_documents(results))  # Find the PDFs.
+        logger.info(
+            "Page %d of about %d: %d PDFs", page_number, total_pages, len(documents)
+        )  # Report progress.
+        statistics.links_discovered += len(documents)  # Count them.
+        for document in documents:  # Download one at a time.
+            try:  # Keep one failure from ending the run.
+                process_document(
+                    page, context, connection, document, statistics
+                )  # Check and download.
+            except Exception:  # Catch anything unexpected.
+                statistics.failed += 1  # Count it.
+                logger.exception("Unexpected error for %s", document.url)  # Log it.
+        statistics.pages_processed += 1  # Count the page.
+        if not results.get("moreResults"):  # The server says this was the last page.
+            return True  # Report completion.
+        page_number += 1  # Move to the next page.
+
+
+def scrape_docs_amd(
+    connection: sqlite3.Connection, statistics: Statistics
+) -> None:  # Download everything found by the docs.amd.com search API.
+    with sync_playwright() as playwright:  # Start and later stop Playwright.
+        logger.info("Launching Chromium")  # Announce browser startup.
+        browser = playwright.chromium.launch(headless=False)  # Open a visible window.
+        try:  # Ensure the browser closes.
+            context = browser.new_context()  # Create a session.
+            page = context.new_page()  # Open a tab.
+            block_unneeded_resources(context, page)  # Save bandwidth.
+            page.goto(
+                BASE_URL, wait_until="load", timeout=NAVIGATION_TIMEOUT_MILLISECONDS
+            )  # Get fresh cookies.
+            if not crawl_search_results(
+                page, context, connection, statistics
+            ):  # Walk every page.
+                raise RuntimeError(
+                    "The API search did not finish"
+                )  # Report an incomplete run.
+        finally:  # Run on success, failure, or interruption.
+            browser.close()  # Close Chromium.
+            logger.info("Browser closed")  # Confirm cleanup.
+
+
 def log_summary(statistics: Statistics) -> None:  # Display the final totals.
     logger.info("========== Final summary ==========")  # Print a heading.
     logger.info(
@@ -699,11 +841,38 @@ def log_summary(statistics: Statistics) -> None:  # Display the final totals.
     )  # Show the folder.
 
 
+def parse_arguments() -> argparse.Namespace:  # Read the command line.
+    parser = argparse.ArgumentParser(
+        description=__doc__, add_help=False
+    )  # Create the option reader.
+    parser.add_argument(  # Choose which source to download from.
+        "source",
+        nargs="?",
+        choices=("documentation-hub", "docs-amd"),
+        help="omit to run both",
+    )  # Finish the source option.
+    return parser.parse_args()  # Return the chosen options.
+
+
 def main() -> int:  # Coordinate the whole program.
-    configure_logging()  # Set up logging first.
+    options = (
+        parse_arguments()
+    )  # Stop early on a wrong argument, before touching any files.
+    configure_logging()  # Set up logging.
     statistics = Statistics()  # Start all counters at zero.
     exit_code = 0  # Assume success.
-    try:  # Catch failures from setup and scraping.
+    tasks = {  # Connect each argument to its job.
+        "documentation-hub": lambda connection: scrape(
+            connection, statistics
+        ),  # Search results on amd.com.
+        "docs-amd": lambda connection: scrape_docs_amd(
+            connection, statistics
+        ),  # API search.
+    }  # Finish the job list.
+    selected = (
+        [options.source] if options.source else list(tasks)
+    )  # Run one job, or both in order.
+    try:  # Catch failures from setup and interruption.
         DOWNLOAD_DIRECTORY.mkdir(exist_ok=True)  # Create the download folder.
         for leftover in DOWNLOAD_DIRECTORY.glob(
             "*.pdf.part"
@@ -711,19 +880,19 @@ def main() -> int:  # Coordinate the whole program.
             leftover.unlink()  # Remove each partial file.
         with closing(
             initialize_database()
-        ) as connection:  # Open the database and close it afterwards.
-            scrape(connection, statistics)  # Scrape and download.
+        ) as connection:  # Open one database for the whole run.
+            for name in selected:  # Run each chosen job.
+                logger.info("Starting %s", name)  # Announce the job.
+                try:  # Keep one job's failure from stopping the other.
+                    tasks[name](connection)  # Run the job.
+                except Exception:  # Handle browser, network and other problems.
+                    logger.exception("%s failed", name)  # Log the details.
+                    exit_code = 1  # Mark failure.
     except KeyboardInterrupt:  # Handle Ctrl+C.
         logger.warning("Interrupted by the user")  # Report the interruption.
         exit_code = 130  # Use the conventional interrupt code.
-    except sqlite3.Error:  # Handle database setup errors.
-        logger.exception("Database error")  # Log the details.
-        exit_code = 1  # Mark failure.
-    except PlaywrightError:  # Handle browser startup and session errors.
-        logger.exception("Browser error")  # Log the details.
-        exit_code = 1  # Mark failure.
-    except Exception:  # Handle all other problems.
-        logger.exception("Unexpected error")  # Log the details.
+    except (sqlite3.Error, OSError):  # Handle setup errors.
+        logger.exception("Setup failed")  # Log the details.
         exit_code = 1  # Mark failure.
     finally:  # Always report what was done.
         log_summary(statistics)  # Show the totals.
