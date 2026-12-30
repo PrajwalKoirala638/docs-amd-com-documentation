@@ -812,6 +812,37 @@ def describe_kinds(results):  # Count what kind of items one result page holds.
     )  # Finish the tally.
 
 
+def save_shared_names(
+    page, context, connection, statistics, names
+):  # Save documents whose filenames clash.
+    shared = [
+        group for group in names.values() if len(group) > 1
+    ]  # Keep names used by several documents.
+    total = sum(len(group) for group in shared)  # Count the documents involved.
+    logger.info(
+        "Saving %d documents that share a filename, each with its own code", total
+    )  # Explain.
+    for group in shared:  # Visit each shared name.
+        for url, document in group.items():  # Visit each document using it.
+            code = hashlib.sha256(url.encode()).hexdigest()[
+                :8
+            ]  # Make a code that is the same on every run.
+            filename = f"{document.filename.removesuffix('.pdf')}_{code}.pdf"  # Add the code to the name.
+            unique = Document(
+                url, document.title, filename
+            )  # Describe the file under its new name.
+            if (
+                DOWNLOAD_DIRECTORY / filename
+            ).exists():  # It was saved by an earlier run.
+                statistics.skipped_existing += 1  # Count the skip.
+            elif save_pdf(page, context, unique):  # Download it.
+                statistics.downloaded += 1  # Count the success.
+                record_status(connection, unique, "downloaded")  # Remember the success.
+            else:  # The download did not succeed.
+                statistics.failed += 1  # Count the failure.
+                record_status(connection, unique, "failed")  # Remember the failure.
+
+
 def crawl_search_results(
     page, context, connection, statistics, progress
 ):  # Walk through the result pages.
@@ -819,9 +850,6 @@ def crawl_search_results(
     names = progress.setdefault(
         "names", {}
     )  # Remember which address first used each filename.
-    clashes = progress.setdefault(
-        "clashes", set()
-    )  # Addresses that share a name with another document.
     while True:  # Continue until the server has no more results.
         results = search_api(page, page_number)  # Request this page.
         if results is None:  # The request failed.
@@ -841,15 +869,9 @@ def crawl_search_results(
         )  # Finish the message.
         statistics.links_discovered += len(documents)  # Count them.
         for document in documents:  # Download one at a time.
-            if (
-                names.setdefault(document.filename, document.url) != document.url
-            ):  # Another document used this name.
-                clashes.add(document.url)  # Count it once.
-                logger.warning(
-                    "Same filename as another document: %s (%s)",
-                    document.filename,
-                    document.url,
-                )  # Report.
+            names.setdefault(document.filename, {})[
+                document.url
+            ] = document  # Group documents by filename.
             try:  # Keep one failure from ending the run.
                 process_document(
                     page, context, connection, document, statistics
@@ -868,9 +890,9 @@ def crawl_search_results(
     logger.info(
         "API search ended at page %d because %s", page_number, reason
     )  # Say why it ended.
-    logger.info(
-        "Documents sharing a filename with another document: %d", len(clashes)
-    )  # Show possible losses.
+    save_shared_names(
+        page, context, connection, statistics, names
+    )  # Save every document in each clash.
     return True  # Report completion.
 
 
@@ -971,6 +993,7 @@ def main() -> int:  # Coordinate the whole program.
                     reached = (
                         progress["hub_page"],
                         progress["page"],
+                        statistics.downloaded,
                     )  # Note where this attempt began.
                     try:  # Watch for browser problems.
                         tasks[name](connection)  # Run the job.
@@ -983,6 +1006,7 @@ def main() -> int:  # Coordinate the whole program.
                         moved = (
                             progress["hub_page"],
                             progress["page"],
+                            statistics.downloaded,
                         ) != reached  # Check for progress.
                         restarts = (
                             1 if moved else restarts + 1
